@@ -1,0 +1,436 @@
+% Самодостаточный исходник. Сборка: latexmk -pdf itmo-int4-report.tex
+\documentclass[a4paper,10pt]{article}
+\usepackage[T2A]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english,russian]{babel}
+\usepackage[left=20mm,right=20mm,top=16mm,bottom=19mm,footskip=10.5mm]{geometry}
+\usepackage{amsmath,amsfonts,booktabs,tabularx,caption,setspace}
+\usepackage{pgfplots}
+\usepackage[unicode,hidelinks]{hyperref}
+\pgfplotsset{compat=1.18}
+\hypersetup{
+  pdftitle={INT4-квантование весов Llama 3.2 на Triton},
+  pdfsubject={Оценка качества, памяти и скорости W4A16 на NVIDIA H200},
+  pdfauthor={Итоговый проект ИТМО}
+}
+\setstretch{1.12}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{2em}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.14}
+\raggedbottom
+\captionsetup{hypcap=false}
+\captionsetup[table]{font=small,labelfont=bf,skip=4pt,position=top}
+\captionsetup[figure]{font=small,labelfont=normalfont,labelsep=period,
+  justification=raggedright,singlelinecheck=false,skip=5pt}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\head}[1]{\textbf{#1}}
+\newcommand{\two}[2]{\shortstack[r]{\head{#1}\\\head{#2}}}
+\newcommand{\source}[1]{\hyperlink{source#1}{[#1]}}
+\newcommand{\repo}{https://github.com/homomorfism/itmo-final-project}
+\newcommand{\revision}{b720e6917cac3cb0ceb1f0585623451259aea4a9}
+\newcommand{\filelink}[2]{\href{\repo/blob/\revision/#1}{#2}}
+\newcommand{\dirlink}[2]{\href{\repo/tree/\revision/#1}{#2}}
+\newcommand{\lmhead}{\texttt{lm\_head}}
+\newcommand{\reporttable}[1]{\par\medskip\begin{minipage}{\linewidth}
+  \centering\small\captionof{table}{#1}}
+\newcommand{\finishtable}{\end{minipage}\par\medskip}
+
+\definecolor{curve}{RGB}{17,80,127}
+\definecolor{outside}{RGB}{188,83,23}
+\definecolor{guides}{RGB}{223,228,232}
+\pgfplotsset{
+  report axis/.style={
+    scale only axis,grid=major,major grid style={guides,line width=0.3pt},
+    axis line style={black!65,line width=0.45pt},tick align=outside,
+    tick style={black!65},tick pos=left,
+    tick label style={font=\sffamily\scriptsize,/pgf/number format/use period},
+    label style={font=\sffamily\small},title style={font=\sffamily\small},
+    xmin=800,xmax=2600,scaled x ticks=false,
+    xticklabel style={/pgf/number format/1000 sep={\,}},
+    xlabel={Размер модели, MiB},
+  },
+  frontier/.style={curve,thick,mark=*,mark size=2pt},
+  dominated/.style={only marks,outside,mark=diamond*,mark size=2.4pt},
+}
+\tikzset{point label/.style={font=\sffamily\scriptsize,text=black,inner sep=2pt}}
+
+\begin{document}
+\renewcommand{\figurename}{Рисунок}
+\begin{center}
+  {\LARGE\bfseries INT4-квантование весов Llama 3.2 на Triton\par}
+\end{center}
+\medskip
+
+\textbf{Основной результат.} На NVIDIA H200 квантование линейных слоёв
+Llama-3.2-1B-Instruct с группой из 128 весов сократило размер модели с
+$2\,357$ до \textbf{994 MiB}. На WikiText-2 perplexity (PPL) выросла
+с 13.165 до 16.431, то есть на \textbf{24.8\%}. При группе из 32 весов
+модель заняла на 87 MiB больше, зато рост PPL относительно BF16
+составил \textbf{12.5\%}. В режиме G128 скорость генерации через CUDA Graph
+выросла на 9.6\% относительно PyTorch BF16, а обработка входа из $2\,048$
+токенов заняла в 1.85 раза больше времени.
+
+\section{Задача и мотивация}
+
+При генерации каждого следующего токена модель снова обращается к весам
+линейных слоёв. Если хранить веса в четырёх битах, при чтении из памяти
+GPU нужно передавать меньше данных. При этом распаковка занимает время,
+а округление весов меняет предсказания модели. Выигрыш в скорости зависит
+от того, сколько токенов слой обрабатывает за один вызов.
+
+Задача проекта \source{1} состоит в том, чтобы реализовать на Triton групповое
+квантование весов и умножение матриц W4A16, встроить их в Llama и определить,
+как размер группы влияет на память, качество предсказаний и задержку.
+В обозначении W4A16 веса занимают 4 бита, активации остаются 16-битными.
+
+\section{Условия эксперимента}
+
+\reporttable{Настройки измерений на NVIDIA H200}
+\begin{tabularx}{0.95\linewidth}{@{}L{0.245\linewidth}Y@{}}
+\toprule
+\head{Компонент} & \head{Настройка} \\
+\midrule
+Модель & \texttt{unsloth/Llama-3.2-1B-Instruct}, ревизия \texttt{5a8abab4a5d6} \\
+Данные & Тестовая выборка WikiText-2-raw-v1, 141 неперекрывающееся окно по $2\,048$ токенов \\
+Оборудование & NVIDIA H200 (\texttt{sm\_90}). На GPU~4 тестировали ядра и измеряли их скорость, на GPU~5 оценивали полную модель \\
+Окружение & Python 3.12.3, PyTorch 2.5.1+cu121, CUDA 12.1, Triton 3.1.0, Transformers 4.49.0 \\
+Обработка входа & Одна последовательность из $2\,048$ токенов, полный расчёт логитов, KV-кеш отключён \\
+Генерация & Одна последовательность, промпт из 128 токенов, затем 128 шагов со статическим KV-кешем \\
+\bottomrule
+\end{tabularx}
+\finishtable
+
+\reporttable{Режимы сравнения и назначение контрольных запусков}
+\begin{tabularx}{0.95\linewidth}{@{}L{0.245\linewidth}Y@{}}
+\toprule
+\head{Режим} & \head{Что проверяем} \\
+\midrule
+PyTorch BF16 и FP16 & Исходная модель в двух форматах. Основная точка сравнения для относительных изменений \textemdash{} PyTorch BF16. \\
+Triton W16 & Как меняется скорость при замене реализации линейных слоёв с сохранением BF16-весов. \\
+W4 G128, G64, G32 & Как размер группы $G$ влияет на точность представления весов, объём метаданных и время вычислений. \\
+W4 G128 + \lmhead & Что даёт дополнительное квантование выходной проекции. \\
+W4-fake & Какую PPL даёт PyTorch с весами G128, заранее восстановленными в BF16. \\
+\bottomrule
+\end{tabularx}
+\finishtable
+
+\newpage
+\section{Квантование и реализация на Triton}
+
+Для матрицы весов $W\in\mathbb{R}^{N\times K}$ каждый выходной канал
+разбивается на группы по $G$ соседних значений вдоль $K$. В каждой группе
+используется асимметричное квантование с округлением к ближайшему целому
+\source{2}. Нижняя и верхняя границы диапазона равны
+$a=\min(0,\min_i w_i)$ и $b=\max(0,\max_i w_i)$. Обозначим округление
+$R(x)=\lfloor x+0.5\rfloor$, а ограничение диапазона $C(x)=\min(15,\max(0,x))$.
+Тогда для группы с $b>a$
+\[
+  s=\mathrm{FP16}\!\left(\frac{b-a}{15}\right),\qquad
+  z=C\bigl(R(-a/s)\bigr),\qquad
+  q_i=C\bigl(R(w_i/s)+z\bigr),\qquad
+  \hat w_i=(q_i-z)s .
+\]
+Для полностью нулевой группы $s=1$. Код упаковывает восемь значений $q_i$
+в одно слово \texttt{int32} и хранит для каждой группы два числа FP16
+\textemdash{} масштаб $s$ и нулевую точку $z$. Поэтому на вес приходится
+$4+32/G$ бит с учётом метаданных. При $G=128$ это 4.25 бита, а при $G=32$
+уже 5 бит.
+
+Модуль \texttt{Int4Linear} заменяет линейные слои декодера.
+Для входа $X\in\mathbb{R}^{M\times K}$ он вычисляет $Y=X\hat W^{\mathsf T}$,
+где $M$ обозначает число строк активаций. Ядро восстанавливает нужный блок
+весов в момент умножения. Это позволяет обойтись без записи всей матрицы
+$\hat W$ в глобальную память GPU.
+
+\reporttable{Выбор вычислительного ядра на H200}
+\begin{tabularx}{0.95\linewidth}{@{}L{0.16\linewidth}L{0.23\linewidth}Y@{}}
+\toprule
+\head{Число строк} & \head{Реализация} & \head{Вычисления} \\
+\midrule
+$M=1$ & GEMV & Одно ядро распаковывает веса и суммирует вклады в регистрах. \\
+$2\leq M\leq64$ & GEMM со split-K & Блоки записывают частичные суммы в FP32. Отдельное ядро собирает результат. \\
+$M>64$ & Блочный GEMM & Triton подбирает размеры блоков. Тензорные ядра выполняют умножение в BF16 с накоплением в FP32. \\
+\bottomrule
+\end{tabularx}
+\finishtable
+
+На H200 успешно прошли \textbf{85 тестов} \source{3}. Они проверяют
+квантование и умножение по эталону PyTorch, трёхмерный вход и смещение,
+нестандартные шаги по памяти, повторные вызовы и границу $M=64/65$.
+
+\section{Время работы линейных слоёв}
+
+Для каждого $M$ измерено время семи проекций одного блока Llama —
+$q,k,v,o$, а также \texttt{gate}, \texttt{up} и \texttt{down}. Скрипт
+использует случайные тензоры с размерами реальных слоёв и воспроизводит
+CUDA Graph после прогрева \source{4}. Каждая строка содержит сумму семи
+измерений. Обе версии W4 запускались на одной H200 при $G=128$.
+
+\reporttable{Суммарное время семи проекций в мс и ускорение W4 после оптимизации}
+\begin{tabular*}{0.95\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+\head{$M$} & \two{PyTorch}{BF16} & \two{PyTorch}{FP16} &
+\two{Triton}{W16} & \two{W4}{до} & \two{W4}{после} & \two{Ускорение}{W4, раз} \\
+\midrule
+1       & 0.051 & 0.052 & 0.029 & 0.099 & 0.045 & \textbf{2.21} \\
+16      & 0.059 & 0.054 & 0.074 & 0.114 & 0.068 & 1.68 \\
+128     & 0.065 & 0.069 & 0.087 & 0.247 & 0.166 & 1.49 \\
+512     & 0.140 & 0.141 & 0.142 & 0.389 & 0.316 & 1.23 \\
+$2\,048$ & 0.410 & 0.420 & 0.412 & 1.186 & 1.064 & 1.12 \\
+\bottomrule
+\end{tabular*}
+\finishtable
+
+При $M=1$ ускорение относительно исходного W4 составило \textbf{2.21 раза},
+а относительно PyTorch BF16 \textbf{1.13 раза}. Отношения вычислены до
+округления времени. При $M=2\,048$ PyTorch BF16 выполняет те же проекции
+за 0.410 мс против 1.064 мс у W4. Веса в микробенчмарке повторно попадают
+в кеш L2, поэтому скорость полной модели измерялась отдельно.
+
+\newpage
+\section{Качество и память модели}
+
+В каждом окне модель предсказывает токены со второго по последний.
+Всего на тестовой выборке \mbox{WikiText-2} получено $141\cdot 2\,047=288\,627$
+предсказаний \source{5}. Пусть $L$ обозначает среднюю отрицательную
+логарифмическую вероятность правильного токена. Тогда
+\[
+  \mathrm{PPL}=\exp(L),\qquad
+  \Delta\mathrm{PPL}=
+  \left(\frac{\mathrm{PPL}_{\text{режим}}}{\mathrm{PPL}_{\text{BF16}}}-1\right)
+  \cdot 100\%.
+\]
+Чем ниже PPL, тем лучше модель предсказывает текст. Положительное изменение
+означает ухудшение относительно PyTorch BF16.
+
+\reporttable{Perplexity на WikiText-2, размер весов и пик памяти при оценке PPL}
+\begin{tabular*}{0.95\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+\head{Режим} & \head{PPL} & \two{$\Delta$PPL}{к BF16} &
+\two{Линейные}{слои, MiB} & \two{Вся модель,}{MiB} & \two{Пик памяти,}{GiB} \\
+\midrule
+PyTorch BF16 & 13.165 & 0\% & $1\,856$ & $2\,357$ & 4.84 \\
+PyTorch FP16 & 13.160 & $-0.04\%$ & $1\,856$ & $2\,357$ & 4.84 \\
+Triton W16 & 13.165 & 0\% & $1\,856$ & $2\,357$ & 4.81 \\
+\midrule
+W4 G128 & 16.431 & \textbf{+24.8\%} & 493 & \textbf{994} & 3.48 \\
+W4 G64 & 15.419 & +17.1\% & 522 & $1\,023$ & 3.54 \\
+W4 G32 & 14.806 & \textbf{+12.5\%} & 580 & $1\,081$ & 3.60 \\
+W4 G128 + \lmhead & 16.815 & +27.7\% & 626 & $1\,127$ & 3.64 \\
+W4-fake & 16.431 & +24.8\% & $1\,856$ & $2\,357$ & 4.84 \\
+\bottomrule
+\end{tabular*}
+\finishtable
+
+Столбец «Линейные слои» учитывает проекции декодера и дополнительно
+\lmhead{} в режиме с его квантованием. Размер всей модели включает
+уникальные параметры и буферы. У G128 линейные слои занимают в 3.76 раза
+меньше места, вся модель \textemdash{} в 2.37 раза меньше. Пик выделенной
+GPU-памяти при расчёте PPL снизился на 28.1\%, поскольку в него входят
+также промежуточные тензоры.
+
+\begin{minipage}{\linewidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[report axis,width=14.5cm,height=4.85cm,
+  ymin=12.5,ymax=17.5,xtick={800,1200,1600,2000,2400},ytick={13,14,15,16,17},
+  ylabel={Perplexity}]
+\addplot[frontier] coordinates {
+  (994.129,16.431214) (1023.129,15.418816) (1081.129,14.806390) (2357.129,13.164691)};
+\addplot[dominated] coordinates {(1127.207,16.815284)};
+\node[point label,anchor=east,xshift=-2pt] at (axis cs:994.129,16.431214) {G128};
+\node[point label,anchor=west,xshift=2pt] at (axis cs:1023.129,15.418816) {G64};
+\node[point label,anchor=north,yshift=-3pt] at (axis cs:1081.129,14.806390) {G32};
+\node[point label,anchor=north east,yshift=-2pt] at (axis cs:2357.129,13.164691) {PyTorch BF16 и Triton W16};
+\node[point label,anchor=west,xshift=2pt] at (axis cs:1127.207,16.815284) {G128 + lm\_head};
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{Размер модели и PPL для четырёх вариантов INT4 и двух моделей с весами BF16.
+Синяя линия соединяет точки на границе Парето. Вариант с квантованием выходной проекции
+отмечен оранжевым. Он уступает G128 по обеим метрикам.}
+\end{minipage}
+
+\textbf{Откуда берётся потеря качества.} У W4 G128 и W4-fake совпала PPL
+до шестого знака после точки. PyTorch с теми же восстановленными весами
+воспроизводит ухудшение, наблюдаемое у Triton. Это связывает рост PPL
+с округлением весов при квантовании.
+
+\textbf{Почему вырос размер с \lmhead.} В исходной модели входные эмбеддинги
+и выходная проекция используют одну матрицу. После квантования выходной
+проекции исходная матрица остаётся для эмбеддингов. Отдельная копия в INT4
+добавляет 133 MiB, а PPL растёт с 16.431 до 16.815.
+
+\newpage
+\section{Обработка входа и генерация}
+
+\textbf{Обработка входа (prefill).} После прогрева CUDA Graph многократно
+выполняет прямой проход на первом окне WikiText-2 длиной $2\,048$ токенов.
+В замер входят все слои модели и вычисление логитов для каждой позиции.
+KV-кеш отключён. Эта метрика характеризует обработку полного окна
+и не измеряет время до первого токена в сервисе.
+
+\textbf{Генерация (decode).} Для каждого режима используется один и тот же
+промпт из 128 случайных токенов (\texttt{seed = 0}). После заполнения
+статического KV-кеша модель выполняет 128 последовательных шагов, выбирая
+на каждом шаге наиболее вероятный токен. Скрипт измеряет полное время цикла
+с синхронизацией GPU \source{5}. В режиме CUDA Graph воспроизводится
+заранее записанный граф операций, а в режиме eager каждый шаг запускается
+напрямую из Python.
+
+\reporttable{Время и пропускная способность полной модели при размере батча 1}
+\begin{tabular*}{0.95\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\head{Prefill, CUDA Graph}} & \multicolumn{2}{c}{\head{Decode, CUDA Graph}} & \head{Decode, eager} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-6}
+\head{Режим} & \head{мс/окно} & \head{токенов/с} & \head{мс/токен} & \head{токенов/с} & \head{токенов/с} \\
+\midrule
+PyTorch BF16 & 14.03 & $145\,963$ & 2.636 & 379.4 & 123.8 \\
+PyTorch FP16 & 14.27 & $143\,521$ & 2.665 & 375.3 & 120.3 \\
+Triton W16 & 14.11 & $145\,150$ & 2.311 & \textbf{432.7} & 103.4 \\
+\midrule
+W4 G128 & 26.01 & $78\,734$ & 2.405 & 415.7 & 102.2 \\
+W4 G64 & 26.86 & $76\,246$ & 2.412 & 414.6 & 110.4 \\
+W4 G32 & 31.27 & $65\,502$ & 2.437 & 410.4 & 109.8 \\
+W4 G128 + \lmhead & 28.78 & $71\,164$ & 2.382 & 419.8 & 109.3 \\
+W4-fake & 13.99 & $146\,401$ & 2.630 & 380.2 & 132.2 \\
+\bottomrule
+\end{tabular*}
+\finishtable
+
+\begin{minipage}{\linewidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[report axis,width=6.75cm,height=4.65cm,
+  title={Prefill, мс на $2\,048$ токенов},ymin=12,ymax=34,
+  xtick={800,1600,2400},ytick={14,18,22,26,30,34}]
+\addplot[frontier] coordinates {(994.129,26.011557) (2357.129,14.030945)};
+\addplot[dominated] coordinates {(1023.129,26.860577) (1081.129,31.266409)
+ (1127.207,28.778509)};
+\addplot[only marks,outside,mark=diamond,mark size=3.6pt,thick] coordinates {(2357.129,14.109576)};
+\node[point label,anchor=north,xshift=-1pt,yshift=-4pt] at (axis cs:994.129,26.011557) {G128};
+\node[point label,anchor=west,xshift=2pt] at (axis cs:1023.129,26.860577) {G64};
+\node[point label,anchor=west,xshift=2pt] at (axis cs:1081.129,31.266409) {G32};
+\node[point label,anchor=west,xshift=2pt] at (axis cs:1127.207,28.778509) {G128 + lm\_head};
+\node[point label,anchor=east,xshift=-6pt,yshift=-4pt] at (axis cs:2357.129,14.109576) {BF16 и W16};
+\end{axis}
+\end{tikzpicture}
+\hspace{6mm}
+\begin{tikzpicture}
+\begin{axis}[report axis,width=6.75cm,height=4.65cm,
+  title={Decode, мс на токен},ymin=2.26,ymax=2.69,
+  xtick={800,1600,2400},ytick={2.3,2.4,2.5,2.6}]
+\addplot[frontier] coordinates {(994.129,2.405332) (1127.207,2.382037) (2357.129,2.311195)};
+\addplot[dominated] coordinates {(1023.129,2.412211) (1081.129,2.436688) (2357.129,2.635993)};
+\node[point label,anchor=north,xshift=-4pt,yshift=-3pt] at (axis cs:994.129,2.405332) {G128};
+\node[point label,anchor=west,xshift=4pt,yshift=1pt] at (axis cs:1023.129,2.412211) {G64};
+\node[point label,anchor=south west,xshift=1pt] at (axis cs:1081.129,2.436688) {G32};
+\draw[black!55,thin] (axis cs:1127.207,2.375) -- (axis cs:1127.207,2.350);
+\node[point label,anchor=north west,xshift=-2pt,yshift=-10pt] at (axis cs:1127.207,2.382037) {G128 + lm\_head};
+\node[point label,anchor=south east,yshift=4pt] at (axis cs:2357.129,2.311195) {W16};
+\node[point label,anchor=east,xshift=-2pt] at (axis cs:2357.129,2.635993) {BF16};
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{Размер модели и задержка с CUDA Graph. Сопоставлены те же шесть режимов,
+что на рисунке 1. Синим показана граница Парето для каждой пары метрик.
+При обработке входа точки BF16 и W16 почти совпадают.}
+\end{minipage}
+
+\textbf{Влияние длины входа.} Для одного токена G128 даёт 415.7 токена/с
+против 379.4 у PyTorch BF16, выигрыш составляет 9.6\%. На длинном входе
+один блок весов используется сразу для многих токенов. Выгода от сокращения
+чтения весов уменьшается, а распаковка требует дополнительных операций.
+В результате время обработки окна вырастает с 14.03 до 26.01 мс.
+
+\textbf{Влияние способа запуска.} Самый быстрый decode с графом показал
+Triton W16, сохранивший исходную PPL. Без графа G128 уступает PyTorch BF16
+на 17.4\% по скорости генерации. Поэтому выигрыш G128 при использовании
+CUDA Graph нельзя переносить на обычный цикл генерации в Python.
+
+\newpage
+\section{Выбор размера группы и выводы}
+
+Уменьшение группы позволяет точнее подбирать масштаб для соседних весов.
+Плата за это \textemdash{} дополнительные масштабы и нулевые точки.
+В таблице 7 показано, что именно меняется при переходе между режимами W4.
+Разности рассчитаны по исходным данным до округления \source{5}.
+
+\reporttable{Изменение метрик при уменьшении группы. Для скорости использован CUDA Graph}
+\begin{tabular*}{0.95\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+\head{Переход} & \two{Размер модели,}{MiB} & \two{PPL,}{пункты} &
+\two{Prefill,}{мс/окно} & \two{Decode,}{токенов/с} \\
+\midrule
+G128 $\to$ G64 & $+29$ & $-1.012$ & $+0.85$ & $-1.2$ \\
+G64 $\to$ G32 & $+58$ & $-0.612$ & $+4.41$ & $-4.2$ \\
+\midrule
+G128 $\to$ G32 & $+87$ & $-1.625$ & $+5.25$ & $-5.3$ \\
+\bottomrule
+\end{tabular*}
+\finishtable
+
+\textbf{Среди вариантов INT4 самая низкая PPL у G32.}
+При размере $1\,081$ MiB он сохраняет экономию 54.1\% относительно BF16.
+Рост PPL составляет 12.5\% против 24.8\% у G128. При этом обработка окна
+у G32 занимает на 20.2\% больше времени, чем у G128, а скорость генерации
+с графом ниже на 1.3\%.
+
+\textbf{Если на веса выделен 1 GiB, подходит G64.} Из двух режимов,
+которые укладываются в $1\,024$ MiB, он даёт меньшую PPL. Первые 29 MiB
+сверх G128 снижают PPL на 1.012 пункта. Следующие 58 MiB при переходе
+к G32 дают ещё 0.612 пункта. Лимит в этом примере относится только к весам.
+Для оценки PPL у G64 потребовалось 3.54 GiB памяти GPU.
+
+\textbf{Если нужен минимальный размер, выигрывает G128.}
+Из всех проверенных режимов у него самые компактные веса и наименьший пик
+памяти при оценке PPL. Если память позволяет хранить модель в BF16,
+для быстрой генерации с CUDA Graph предпочтителен Triton W16.
+Он достиг 432.7 токена/с при той же PPL, что и PyTorch BF16.
+
+\subsection*{Ограничения эксперимента}
+
+Скорость и качество измеряли для одной модели (Llama-3.2-1B-Instruct)
+на H200 при размере батча 1. WikiText-2 проверяет предсказание следующего токена.
+Для оценки того, как модель выполняет инструкции, нужен отдельный тест.
+Для каждого режима сохранён один итоговый замер генерации из 128 шагов.
+По нему нельзя оценить разброс между запусками или установить, насколько
+устойчиво различие в 1.2 токена/с между G128 и G64.
+Скрипт записывает ревизию модели в результаты. Для точного повторения
+эксперимента нужно также зафиксировать версии модели, токенизатора
+и набора данных при загрузке.
+
+\section*{Источники}
+
+Данные эксперимента от 24 октября 2026 года и код приведены для версии
+\href{\repo/tree/\revision}{\texttt{b720e69}} репозитория
+\href{\repo}{\texttt{homomorfism/itmo-final-project}}. Ссылки ведут на файлы этой версии.
+
+\begingroup
+\small
+\setlength{\parskip}{6pt}
+\hypertarget{source1}{[1]} \filelink{README.md}{Описание проекта и протокол эксперимента}.
+\filelink{results/h200/hardware.json}{Конфигурация GPU и программного окружения}.
+
+\hypertarget{source2}{[2]} Реализация на Triton.
+\filelink{int4_triton/quantize.py}{Квантование и упаковка весов},
+\filelink{int4_triton/gemm.py}{ядра GEMV и GEMM},
+\filelink{int4_triton/qlinear.py}{модуль \texttt{Int4Linear}}.
+
+\hypertarget{source3}{[3]} \filelink{tests/test_kernels.py}{Тесты корректности ядер}
+и \filelink{results/h200/logs/pytest.log}{журнал запуска pytest на H200}.
+
+\hypertarget{source4}{[4]} \filelink{benchmarks/bench_gemm.py}{Микробенчмарк семи проекций}.
+Измерения \filelink{results/h200/gemm_before.json}{до оптимизации}
+и \filelink{results/h200/gemm.json}{после оптимизации}.
+\filelink{changelog.md}{Описание изменений}.
+
+\hypertarget{source5}{[5]} \filelink{benchmarks/eval_llama.py}{Оценка полной модели}.
+\dirlink{results/h200}{Результаты на H200},
+в том числе \filelink{results/h200/llama_w4.json}{G128},
+\filelink{results/h200/groupsize_g64/llama_w4.json}{G64}
+и \filelink{results/h200/groupsize_g32/llama_w4.json}{G32}.
+\par
+\endgroup
+\end{document}

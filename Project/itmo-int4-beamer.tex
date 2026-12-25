@@ -1,0 +1,284 @@
+% Сборка: latexmk -pdf itmo-int4-beamer.tex
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T2A,T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english,russian]{babel}
+\usepackage{booktabs}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usefonttheme{serif}
+\useinnertheme[shadow=true]{rounded}
+\setbeamertemplate{navigation symbols}{}
+\setbeamersize{text margin left=5.5mm,text margin right=5.5mm}
+
+\definecolor{deckblue}{RGB}{0,51,102}
+\definecolor{plotblue}{RGB}{45,116,172}
+\definecolor{plotorange}{RGB}{210,103,36}
+\definecolor{plotgray}{RGB}{115,121,131}
+\definecolor{gridgray}{RGB}{227,229,232}
+\setbeamercolor{normal text}{fg=black,bg=white}
+\setbeamercolor{structure}{fg=deckblue}
+\setbeamercolor{frametitle}{fg=white,bg=deckblue}
+\setbeamercolor{title}{fg=white,bg=deckblue}
+\setbeamercolor{author}{fg=black}
+\setbeamercolor{date}{fg=black}
+\setbeamerfont{title}{size=\Large,series=\mdseries}
+\setbeamerfont{frametitle}{size=\large,series=\mdseries}
+\setbeamertemplate{itemize item}{\color{deckblue}\raisebox{0.16ex}{\scriptsize$\bullet$}}
+\setbeamertemplate{frametitle}{%
+  \nointerlineskip%
+  \begin{beamercolorbox}[wd=\paperwidth,ht=6.1mm,dp=2.7mm,leftskip=3mm]{frametitle}%
+    \usebeamerfont{frametitle}\insertframetitle%
+  \end{beamercolorbox}%
+}
+
+\newcommand{\projecturl}{https://github.com/homomorfism/itmo-final-project}
+\newcommand{\resulturl}{\projecturl/tree/b720e6917cac3cb0ceb1f0585623451259aea4a9/results/h200}
+\newcommand{\currentfootnote}{}
+\newcommand{\slidesource}[2]{\gdef\currentfootnote{\href{#1}{#2}}}
+\setbeamertemplate{footline}{%
+  \leavevmode\hbox to \paperwidth{\hskip5.5mm%
+    \color{gray}\fontsize{5.8}{7}\selectfont\currentfootnote\hfil%
+    \insertframenumber/\inserttotalframenumber\hskip5.5mm}%
+  \vskip1.1mm%
+}
+\setbeameroption{hide notes}
+
+\pgfplotsset{
+  project axis/.style={
+    scale only axis, axis line style={black!65}, tick align=outside, tick style={black!65},
+    tick label style={font=\scriptsize,/pgf/number format/use period},
+    label style={font=\small}, grid=major, major grid style={gridgray},
+  },
+  weights axis/.style={
+    project axis, xmin=800, xmax=2600, xtick={800,1200,1600,2000,2400},
+    scaled x ticks=false, xticklabel style={/pgf/number format/1000 sep={\,}},
+  },
+  front/.style={deckblue, semithick, mark=*, mark size=1.7pt},
+  other/.style={only marks, plotgray, mark=diamond*, mark size=1.4pt},
+}
+\tikzset{plot label/.style={font=\scriptsize,text=black,inner sep=1.4pt}}
+
+\title{INT4-квантование Llama 3.2 на Triton\texorpdfstring{\\[0.4ex]}{. }
+  W4A16 GEMM и измерения на NVIDIA H200}
+\author{Итоговый проект ИТМО}
+\date{Llama-3.2-1B-Instruct}
+
+\begin{document}
+
+\slidesource{\projecturl}{ITMO Final Project, homomorfism/itmo-final-project}
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\slidesource{\projecturl/blob/b720e69/README.md}{ITMO Final Project, постановка задачи и план экспериментов}
+\begin{frame}{Задача и мотивация}
+  \begin{itemize}
+    \setlength{\itemsep}{1.6ex}
+    \item \textbf{Мотивация.} При генерации по одному токену модель на каждом шаге читает веса линейных слоёв. INT4 уменьшает объём хранения и чтения весов. Влияние распаковки на задержку и влияние округления на качество нужно измерить.
+    \item \textbf{Задача.} Реализовать групповое INT4-квантование весов линейных слоёв Llama-3.2-1B-Instruct и ядра W4A16 на Triton.
+    \item \textbf{Эксперимент.} На NVIDIA H200 сравнить группы 128, 64 и 32 с PyTorch BF16 по размеру весов, perplexity на WikiText-2, задержке prefill и decode.
+  \end{itemize}
+\end{frame}
+
+\slidesource{\projecturl/blob/b720e69/README.md\#L32-L43}{ITMO Final Project, README, раздел 1}
+\begin{frame}{Групповое INT4-квантование}
+  \begin{columns}[onlytextwidth,c]
+    \column{0.64\textwidth}
+    \begin{itemize}
+      \setlength{\itemsep}{1.1ex}
+      \item \textbf{W4A16.} Веса хранятся в INT4, активации остаются 16-битными.
+      \item \textbf{Группы вдоль $K$.} По умолчанию в группе 128 весов. Для каждой группы хранятся масштаб и нулевая точка в FP16.
+      \item \textbf{Упаковка.} В одном \texttt{int32} восемь весов. Triton распаковывает и деквантует их внутри GEMM.
+    \end{itemize}
+    \column{0.31\textwidth}
+    \textbf{Сжатие весов декодера}\par\medskip
+    $1\,856 \to 493$ MiB при $G=128$\par\smallskip
+    \textbf{В 3.76 раза} с учётом метаданных.
+  \end{columns}
+  \note{Проект измеряет влияние INT4 на размер модели, perplexity и скорость. Квантование асимметричное. Диапазон включает ноль, а масштаб округляется до FP16 перед квантованием.}
+\end{frame}
+
+\slidesource{\projecturl/blob/b720e69/README.md\#L45-L51}{ITMO Final Project, README, разделы 2 и «Проверка корректности»}
+\begin{frame}{Три пути вычисления на H200}
+  $M$ обозначает число строк активаций на входе линейного слоя.
+  \begin{enumerate}
+    \setlength{\itemsep}{1.2ex}
+    \item \textbf{$M=1$. GEMV за один запуск.}\\
+      Распаковка INT4 и суммирование вкладов в регистрах.
+    \item \textbf{$2\le M\le64$. GEMM с поддержкой split-K.}\\
+      Отдельное ядро суммирует частичные результаты в FP32.
+    \item \textbf{$M>64$. Блочный GEMM.}\\
+      Деквантизация на лету, BF16 tensor cores и автоподбор конфигурации.
+  \end{enumerate}
+  \medskip
+  \textbf{В сохранённом логе H200 прошли 85 тестов.}
+  \note{В ветке небольших M отдельное ядро редукции запускается и при SPLIT K=1. В GEMV умножение и редукция выполняются в FP32.}
+\end{frame}
+
+\slidesource{\resulturl}{ITMO Final Project, результаты H200, gemm.json и gemm\_before.json}
+\begin{frame}{Задержка GEMM и GEMV на H200}
+  Сумма GPU-времени семи проекций одного блока Llama, мс.
+  \begin{center}
+    \renewcommand{\arraystretch}{1.17}
+    \begin{tabular}{@{}rrrr@{}}
+      \toprule
+      \textbf{Токены $M$} & \textbf{PyTorch BF16} & \textbf{Triton W16} & \textbf{Triton W4} \\
+      \midrule
+      1       & 0.051 & 0.029 & 0.045 \\
+      16      & 0.059 & 0.074 & 0.068 \\
+      128     & 0.065 & 0.087 & 0.166 \\
+      512     & 0.140 & 0.142 & 0.316 \\
+      $2\,048$ & 0.410 & 0.412 & 1.064 \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  \textbf{При $M=1$ оптимизация W4 сократила время с 0.099 до 0.045 мс (2.21$\times$).}\par\smallskip
+  \small CUDA Graph, прогретые ядра и повторное чтение одних и тех же весов.
+  \note{Ускорение 2.21 раза сравнивает старый и новый W4 на одной H200. Повторное чтение весов усиливает эффект L2. Задержку полной модели измеряли отдельно.}
+\end{frame}
+
+\slidesource{\resulturl}{ITMO Final Project, результаты H200, WikiText-2}
+\begin{frame}{Качество и память модели}
+  Тестовая выборка WikiText-2, 141 окно по $2\,048$ токенов.
+  \begin{center}
+    \renewcommand{\arraystretch}{1.17}
+    \begin{tabular}{@{}lrrr@{}}
+      \toprule
+      \textbf{Режим} & \textbf{PPL $\downarrow$} & \textbf{Рост PPL к BF16} & \textbf{Веса модели, MiB} \\
+      \midrule
+      PyTorch BF16 & 13.165 & 0.0\% & $2\,357$ \\
+      Triton W4 G128 & 16.431 & \textbf{+24.8\%} & 994 \\
+      Triton W4 G64 & 15.419 & +17.1\% & $1\,023$ \\
+      \textbf{Triton W4 G32} & \textbf{14.806} & \textbf{+12.5\%} & $1\,081$ \\
+      \bottomrule
+    \end{tabular}
+  \end{center}
+  \textbf{У G128 PPL выросла на 24.8\%.} Переход на G32 снижает PPL до 14.806 за дополнительные 87 MiB.
+  \par\smallskip
+  \small Пик выделенной памяти при оценке PPL составил 3.48 GiB у G128 и 4.84 GiB у BF16. PyTorch с теми же деквантованными весами дал PPL 16.431.
+  \note{Относительный рост PPL вычислен как отношение PPL режима к PPL PyTorch BF16 минус единица. Совпадение PPL относится к этому тесту. По умолчанию lm head и входные embeddings делят BF16-веса. При отдельном квантовании выходной проекции добавляется упакованная копия.}
+\end{frame}
+
+\slidesource{\resulturl}{ITMO Final Project, результаты H200, размеры модели и PPL}
+\begin{frame}{Размер весов и perplexity}
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      weights axis, width=12.7cm, height=4.55cm, ymin=12.5, ymax=17.5,
+      ytick={12.5,13.5,14.5,15.5,16.5,17.5},
+      xlabel={Размер весов всей модели, MiB}, ylabel={Perplexity},
+    ]
+      \addplot[front] coordinates {
+        (994.129028,16.431214) (1023.129028,15.418816)
+        (1081.129028,14.806390) (2357.129028,13.164691)
+      };
+      \addplot[other] coordinates {(1127.207153,16.815284)};
+      \node[plot label,anchor=east] at (axis cs:994.129028,16.431214) {W4 G128};
+      \node[plot label,anchor=west] at (axis cs:1023.129028,15.418816) {W4 G64};
+      \node[plot label,anchor=north,yshift=-3pt] at (axis cs:1081.129028,14.806390) {W4 G32};
+      \node[plot label,anchor=north east] at (axis cs:2357.129028,13.164691) {BF16 / Triton W16};
+      \node[plot label,anchor=west] at (axis cs:1127.207153,16.815284) {W4 G128 + \texttt{lm\_head}};
+    \end{axis}
+  \end{tikzpicture}
+  \par\smallskip
+  \small Синяя линия соединяет измеренные точки Парето. Меньше по обеим осям лучше.
+  \note{Граница вычислена отдельно для PPL и размера по значениям JSON без округления. PyTorch BF16 и Triton W16 совпали по размеру и PPL, поэтому им соответствует одна точка. Сравнение включает варианты с реальным хранением W4 и два BF16-бейзлайна.}
+\end{frame}
+
+\slidesource{\resulturl}{ITMO Final Project, результаты H200, скорость полной модели}
+\begin{frame}{Скорость полной модели}
+  \begin{columns}[onlytextwidth,c]
+    \column{0.34\textwidth}
+    \textbf{Prefill, мс на $2\,048$ токенов}\par\medskip
+    \begin{tabular}{@{}lr@{}}
+      PyTorch BF16 & 14.03 \\
+      Triton W4 G128 & 26.01
+    \end{tabular}
+    \par\medskip
+    \small Forward с полными logits и отключённым KV cache.
+    \column{0.64\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        project axis, width=7.85cm, height=3.9cm, ybar=8pt, bar width=13pt, area legend,
+        ymin=0,ymax=500,ytick={0,100,200,300,400,500},
+        xtick={0,1},xticklabels={CUDA Graph,Eager},xmin=-0.54,xmax=1.54,
+        ylabel={Decode, токенов/с}, xmajorgrids=false,
+        nodes near coords, every node near coord/.append style={
+          font=\tiny,/pgf/number format/fixed,/pgf/number format/precision=1,/pgf/number format/use period,
+        },
+        legend style={at={(0.5,-0.16)},anchor=north,legend columns=3,font=\tiny,draw=none},
+      ]
+        \addplot[draw=none,fill=deckblue] coordinates {(0,379.4) (1,123.8)};
+        \addplot[draw=none,fill=plotblue] coordinates {(0,432.7) (1,103.4)};
+        \addplot[draw=none,fill=plotorange] coordinates {(0,415.7) (1,102.2)};
+        \legend{PyTorch BF16,Triton W16,Triton W4 G128}
+      \end{axis}
+    \end{tikzpicture}
+  \end{columns}
+  \medskip
+  \small Decode измеряли в одном прогоне из 128 шагов на режим, batch size 1.
+  \note{Синтетический промпт из 128 токенов и заполнение статического KV cache предшествуют замеру decode. W4 быстрее PyTorch BF16 на 9.6 процента через CUDA Graph, а в eager уступает ему на 17.4 процента.}
+\end{frame}
+
+\slidesource{\resulturl}{ITMO Final Project, результаты H200, задержки CUDA Graph}
+\begin{frame}{Размер весов и задержка}
+  \begin{columns}[onlytextwidth,T]
+    \column{0.49\textwidth}
+    \centering
+    \small\textbf{Prefill, мс на $2\,048$ токенов}\par\smallskip
+    \begin{tikzpicture}
+      \begin{axis}[
+        weights axis, width=6.35cm,height=4.25cm, ymin=10,ymax=36,
+        xtick={800,1600,2400},ytick={10,15,20,25,30,35},
+      ]
+        \addplot[front] coordinates {(994.129028,26.011557) (2357.129028,14.030945)};
+        \addplot[other] coordinates {
+          (1023.129028,26.860577) (1081.129028,31.266409)
+          (1127.207153,28.778509) (2357.129028,14.109576)
+        };
+        \node[plot label,anchor=north,yshift=-9pt] at (axis cs:994.129028,26.011557) {W4 G128};
+        \node[plot label,anchor=west,yshift=1pt] at (axis cs:1023.129028,26.860577) {W4 G64};
+        \node[plot label,anchor=south] at (axis cs:1081.129028,31.266409) {W4 G32};
+        \node[plot label,anchor=west] at (axis cs:1127.207153,28.778509) {W4 + \texttt{lm\_head}};
+        \node[plot label,anchor=north east] at (axis cs:2357.129028,14.030945) {PyTorch BF16};
+      \end{axis}
+    \end{tikzpicture}
+    \column{0.49\textwidth}
+    \centering
+    \small\textbf{Decode, мс на токен}\par\smallskip
+    \begin{tikzpicture}
+      \begin{axis}[
+        weights axis, width=6.35cm,height=4.25cm, ymin=2.2,ymax=2.72,
+        xtick={800,1600,2400},ytick={2.2,2.3,2.4,2.5,2.6,2.7},
+      ]
+        \addplot[front] coordinates {(994.129028,2.405332) (1127.207153,2.382037) (2357.129028,2.311195)};
+        \addplot[other] coordinates {(1023.129028,2.412211) (1081.129028,2.436688) (2357.129028,2.635993)};
+        \node[plot label,anchor=north west,xshift=-3pt,yshift=-10pt] at (axis cs:994.129028,2.405332) {W4 G128};
+        \node[plot label,anchor=north west,xshift=1pt,yshift=-15pt] at (axis cs:1127.207153,2.382037) {W4 + \texttt{lm\_head}};
+        \node[plot label,anchor=north east,yshift=-2pt] at (axis cs:2357.129028,2.311195) {Triton W16};
+        \node[plot label,anchor=south east] at (axis cs:2357.129028,2.635993) {PyTorch BF16};
+      \end{axis}
+    \end{tikzpicture}
+  \end{columns}
+  \centering
+  \small Размер весов всей модели по горизонтали, MiB.\par\smallskip
+  \small CUDA Graph, batch size 1. Decode измеряли одним прогоном из 128 шагов.
+  \note{Синие линии соединяют наблюдаемые точки Парето. Для prefill замеряли forward с отключённым KV cache. Для decode брали среднее wall-clock время шага. G128 с отдельной lm head опередил обычный G128 на 0.023 мс за токен в единственном прогоне.}
+\end{frame}
+
+\slidesource{\projecturl/blob/b720e69/README.md\#L91-L109}{ITMO Final Project, README, оценка Llama-3.2-1B-Instruct}
+\begin{frame}{Как выбрать размер группы W4}
+  \begin{enumerate}
+    \setlength{\itemsep}{1.3ex}
+    \item \textbf{G128 при жёстком ограничении памяти.}\\
+      Веса занимают 994 MiB (на 58\% меньше BF16), а PPL выше на 24.8\%.
+    \item \textbf{G32 даёт лучшую PPL среди вариантов W4.}\\
+      Рост PPL к BF16 составляет 12.5\%. Веса занимают $1\,081$ MiB, всего на 87 MiB больше G128. Prefill занимает 31.27 мс против 26.01 мс у G128.
+    \item \textbf{Выигрыш G128 в decode зависит от режима запуска.}\\
+      G128 дал +9.6\% к PyTorch BF16 через CUDA Graph в одном прогоне. В eager PyTorch BF16 был быстрее.
+  \end{enumerate}
+\end{frame}
+
+\end{document}
